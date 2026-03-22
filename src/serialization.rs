@@ -31,6 +31,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::{consts::CB_OBJ_TAG_MIN, Buffer, Error, ObjectId, Result};
+use log::error;
 
 pub const OBJ_DISCOVERY: u32 = 0x7e;
 
@@ -46,18 +47,23 @@ impl<'a> Tlv<'a> {
     /// Parses a `Tlv` from a buffer, returning the remainder of the buffer.
     pub(crate) fn parse(buffer: &'a [u8]) -> Result<(&'a [u8], Self)> {
         if buffer.len() < CB_OBJ_TAG_MIN || !has_valid_length(&buffer[1..], buffer.len() - 1) {
+            error!("Tlv::parse SizeError: buf_len={}", buffer.len());
             return Err(Error::SizeError);
         }
 
         let tag = buffer[0];
         let mut len = 0;
         let offset = 1 + get_length(&buffer[1..], &mut len);
-        let buffer = buffer.get(offset..).ok_or(Error::SizeError)?;
+        let buffer = buffer.get(offset..).ok_or_else(|| {
+            error!("Tlv::parse SizeError: offset {} out of bounds", offset);
+            Error::SizeError
+        })?;
 
         if buffer.len() >= len {
             let (value, buffer) = buffer.split_at(len);
             Ok((buffer, Tlv { tag, value }))
         } else {
+            error!("Tlv::parse SizeError: buf_len={} < declared len={}", buffer.len(), len);
             Err(Error::SizeError)
         }
     }
@@ -66,6 +72,7 @@ impl<'a> Tlv<'a> {
     /// `Buffer` containing only the value part of the `Tlv`.
     pub(crate) fn parse_single(mut buffer: Buffer, tag: u8) -> Result<Buffer> {
         if buffer.len() < CB_OBJ_TAG_MIN || !has_valid_length(&buffer[1..], buffer.len() - 1) {
+            error!("Tlv::parse_single SizeError: buf_len={}", buffer.len());
             return Err(Error::SizeError);
         }
 

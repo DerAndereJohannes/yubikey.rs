@@ -565,7 +565,13 @@ impl Key {
             };
 
             if !buf.is_empty() {
-                let cert = Certificate::from_bytes(buf)?;
+                let cert = match Certificate::from_bytes(buf) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        debug!("error parsing certificate in slot {:?}: {}", slot, e);
+                        continue;
+                    }
+                };
                 keys.push(Key { slot, cert });
             }
         }
@@ -665,6 +671,26 @@ pub fn generate(
     offset += touch_len;
 
     let response = txn.transfer_data(&templ, &in_data[..offset], 1024)?;
+
+    // SW 6A81 "function not supported": the device may not support YubiKey-specific
+    // pin/touch policy TLVs (0xAA, 0xAB). Retry with only the algorithm TLV, which
+    // is all that is required by the standard PIV GENERATE ASYMMETRIC command.
+    let response = if response.status_words() == StatusWords::Other(0x6a81)
+        && (pin_len > 0 || touch_len > 0)
+    {
+        debug!(
+            "device returned 6A81 (function not supported) for key generation with \
+             pin/touch policies; retrying without policy TLVs"
+        );
+        // Reconstruct in_data with only the algorithm TLV.
+        let mut in_data_std = [0u8; 5];
+        let std_offset = Tlv::write_as(&mut in_data_std, 0xac, 3, |buf| {
+            assert_eq!(algorithm.write(buf).expect("large enough"), 3);
+        })?;
+        txn.transfer_data(&templ, &in_data_std[..std_offset], 1024)?
+    } else {
+        response
+    };
 
     if !response.is_success() {
         let err_msg = "failed to generate new key";

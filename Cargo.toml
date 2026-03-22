@@ -23,6 +23,7 @@ members = [".", "cli"]
 chrono = "0.4.23"
 cookie-factory = "0.3"
 der-parser = "8"
+aes = "0.8"
 des = "0.8"
 elliptic-curve = "0.13"
 hex = { package = "base16ct", version = "0.2", features = ["alloc"] }

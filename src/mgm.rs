@@ -73,6 +73,155 @@ pub(crate) const DES_LEN_3DES: usize = DES_LEN_DES * 3;
 #[cfg(feature = "untested")]
 const ITER_MGM_PBKDF2: u32 = 10000;
 
+/// Algorithm used for the management key (MGM).
+///
+/// Per NIST SP 800-73-4, PIV implementations may support 3DES and/or AES
+/// management keys. AES-128, AES-192, and AES-256 are defined in the standard.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MgmKeyAlgorithm {
+    /// Triple-DES (algorithm ID 0x03) — YubiKey default
+    TripleDes,
+    /// AES-128 (algorithm ID 0x08)
+    Aes128,
+    /// AES-192 (algorithm ID 0x0A)
+    Aes192,
+    /// AES-256 (algorithm ID 0x0C)
+    Aes256,
+}
+
+impl MgmKeyAlgorithm {
+    /// PIV algorithm identifier byte used in GENERAL AUTHENTICATE APDUs.
+    pub fn algorithm_id(self) -> u8 {
+        match self {
+            Self::TripleDes => 0x03,
+            Self::Aes128 => 0x08,
+            Self::Aes192 => 0x0A,
+            Self::Aes256 => 0x0C,
+        }
+    }
+
+    /// Block size in bytes (8 for 3DES, 16 for AES).
+    pub fn block_size(self) -> usize {
+        match self {
+            Self::TripleDes => 8,
+            Self::Aes128 | Self::Aes192 | Self::Aes256 => 16,
+        }
+    }
+
+    /// Expected key length in bytes.
+    pub fn key_len(self) -> usize {
+        match self {
+            Self::TripleDes => DES_LEN_3DES,
+            Self::Aes128 => 16,
+            Self::Aes192 => 24,
+            Self::Aes256 => 32,
+        }
+    }
+}
+
+/// Maximum key size across all supported algorithms (AES-256 = 32 bytes).
+const MAX_MGM_KEY_LEN: usize = 32;
+
+/// A PIV management key that supports 3DES and AES algorithms.
+///
+/// This is a more general form of [`MgmKey`] that supports AES management keys
+/// as defined in NIST SP 800-73-4. Use this when working with PIV devices
+/// that use AES management keys (e.g. devices with AES-192 default keys).
+#[derive(Clone)]
+pub struct ManagementKey {
+    algorithm: MgmKeyAlgorithm,
+    key: [u8; MAX_MGM_KEY_LEN],
+}
+
+impl ManagementKey {
+    /// Create a management key from a byte slice and algorithm.
+    ///
+    /// Returns an error if the slice length does not match the algorithm's key length.
+    pub fn from_bytes(algorithm: MgmKeyAlgorithm, bytes: &[u8]) -> Result<Self> {
+        let key_len = algorithm.key_len();
+        if bytes.len() != key_len {
+            error!(
+                "ManagementKey::from_bytes SizeError: got {} bytes, expected {} for {:?}",
+                bytes.len(),
+                key_len,
+                algorithm,
+            );
+            return Err(Error::SizeError);
+        }
+        let mut key = [0u8; MAX_MGM_KEY_LEN];
+        key[..key_len].copy_from_slice(bytes);
+        Ok(Self { algorithm, key })
+    }
+
+    /// Return the algorithm of this management key.
+    pub fn algorithm(&self) -> MgmKeyAlgorithm {
+        self.algorithm
+    }
+
+    /// Return the key bytes for this management key (length matches algorithm).
+    pub fn key_bytes(&self) -> &[u8] {
+        &self.key[..self.algorithm.key_len()]
+    }
+
+    /// Encrypt a single block using this management key (ECB mode).
+    ///
+    /// The input and output slice length must equal `algorithm.block_size()`.
+    pub(crate) fn encrypt_block(&self, input: &[u8]) -> Vec<u8> {
+        let mut output = input.to_vec();
+        match self.algorithm {
+            MgmKeyAlgorithm::TripleDes => {
+                TdesEde3::new(GenericArray::from_slice(&self.key[..DES_LEN_3DES]))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes128 => {
+                aes::Aes128::new(GenericArray::from_slice(&self.key[..16]))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes192 => {
+                aes::Aes192::new(GenericArray::from_slice(&self.key[..24]))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes256 => {
+                aes::Aes256::new(GenericArray::from_slice(&self.key[..32]))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+        }
+        output
+    }
+
+    /// Decrypt a single block using this management key (ECB mode).
+    ///
+    /// The input and output slice length must equal `algorithm.block_size()`.
+    pub(crate) fn decrypt_block(&self, input: &[u8]) -> Vec<u8> {
+        let mut output = input.to_vec();
+        match self.algorithm {
+            MgmKeyAlgorithm::TripleDes => {
+                TdesEde3::new(GenericArray::from_slice(&self.key[..DES_LEN_3DES]))
+                    .decrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes128 => {
+                aes::Aes128::new(GenericArray::from_slice(&self.key[..16]))
+                    .decrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes192 => {
+                aes::Aes192::new(GenericArray::from_slice(&self.key[..24]))
+                    .decrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+            MgmKeyAlgorithm::Aes256 => {
+                aes::Aes256::new(GenericArray::from_slice(&self.key[..32]))
+                    .decrypt_block(GenericArray::from_mut_slice(&mut output));
+            }
+        }
+        output
+    }
+}
+
+impl Drop for ManagementKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 /// Management Key (MGM) key types (manual/derived/protected).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum MgmType {

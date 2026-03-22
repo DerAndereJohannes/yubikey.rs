@@ -64,7 +64,7 @@ pub use crate::{
     chuid::ChuId,
     config::Config,
     error::{Error, Result},
-    mgm::{MgmKey, MgmType},
+    mgm::{MgmKey, MgmKeyAlgorithm, MgmType, ManagementKey},
     piv::Key,
     policy::{PinPolicy, TouchPolicy},
     reader::Context,

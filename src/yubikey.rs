@@ -36,7 +36,7 @@ use crate::{
     chuid::ChuId,
     config::Config,
     error::{Error, Result},
-    mgm::MgmKey,
+    mgm::{MgmKey, ManagementKey},
     piv,
     reader::{Context, Reader},
     transaction::Transaction,
@@ -98,6 +98,7 @@ impl TryFrom<&[u8]> for Serial {
 
     fn try_from(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 4 {
+            error!("Serial SizeError: {} bytes (expected <= 4)", bytes.len());
             return Err(Error::SizeError);
         }
 
@@ -341,49 +342,98 @@ impl YubiKey {
     }
 
     /// Authenticate to the card using the provided management key (MGM).
+    ///
+    /// This is a convenience wrapper around [`authenticate_with`] for 3DES keys.
     pub fn authenticate(&mut self, mgm_key: MgmKey) -> Result<()> {
+        use crate::mgm::MgmKeyAlgorithm;
+        let key = ManagementKey::from_bytes(MgmKeyAlgorithm::TripleDes, mgm_key.as_ref())?;
+        self.authenticate_with(&key)
+    }
+
+    /// Authenticate to the card using any supported PIV management key algorithm.
+    ///
+    /// Supports 3DES (algorithm ID `0x03`) as well as AES-128 (`0x08`),
+    /// AES-192 (`0x0A`), and AES-256 (`0x0C`) as specified in NIST SP 800-73-4.
+    pub fn authenticate_with(&mut self, mgm_key: &ManagementKey) -> Result<()> {
+        use subtle::ConstantTimeEq;
+
+        let algo_id = mgm_key.algorithm().algorithm_id();
+        let block_size = mgm_key.algorithm().block_size();
         let txn = self.begin_transaction()?;
 
-        // get a challenge from the card
-        let challenge = Apdu::new(Ins::Authenticate)
-            .params(ALGO_3DES, KEY_CARDMGM)
+        // Step 1: request a challenge from the card.
+        // GENERAL AUTHENTICATE with empty witness tag (0x80 0x00) asks the card
+        // to generate a random challenge encrypted under the management key.
+        let challenge_resp = Apdu::new(Ins::Authenticate)
+            .params(algo_id, KEY_CARDMGM)
             .data([TAG_DYN_AUTH, 0x02, 0x80, 0x00])
             .transmit(&txn, 261)?;
 
-        if !challenge.is_success() || challenge.data().len() < 12 {
+        // The response is a DynAuth TLV: 7C len 80 <block_size> <encrypted_challenge>
+        let expected_min_len = 2 + 2 + block_size; // TAG_DYN_AUTH + len + 0x80 + len + data
+        if !challenge_resp.is_success() || challenge_resp.data().len() < expected_min_len {
+            error!(
+                "authenticate_with: bad challenge response: success={}, data_len={}, expected_min={}",
+                challenge_resp.is_success(),
+                challenge_resp.data().len(),
+                expected_min_len,
+            );
             return Err(Error::AuthenticationError);
         }
 
-        // send a response to the cards challenge and a challenge of our own.
-        let response = mgm_key.decrypt(challenge.data()[4..12].try_into().unwrap());
+        // The encrypted challenge starts at offset 4 (7C len 80 len <data...>)
+        let encrypted_challenge = &challenge_resp.data()[4..4 + block_size];
 
-        let mut data = [0u8; 22];
+        // Step 2: decrypt the card's challenge to prove we hold the key,
+        // and send our own random challenge (plaintext) for the card to encrypt.
+        let our_response = mgm_key.decrypt_block(encrypted_challenge);
+
+        // Build: 7C (4 + block_size + 2 + block_size) 80 block_size <response> 81 block_size <our_challenge>
+        let inner_len = 2 + block_size + 2 + block_size;
+        let total_len = 2 + inner_len; // TAG + len byte(s)
+        let mut data = vec![0u8; total_len];
+        let mut our_challenge = vec![0u8; block_size];
+        OsRng.fill_bytes(&mut our_challenge);
+
         data[0] = TAG_DYN_AUTH;
-        data[1] = 20; // 2 + 8 + 2 +8
+        data[1] = inner_len as u8;
         data[2] = 0x80;
-        data[3] = 8;
-        data[4..12].copy_from_slice(&response);
-        data[12] = 0x81;
-        data[13] = 8;
-        OsRng.fill_bytes(&mut data[14..22]);
+        data[3] = block_size as u8;
+        data[4..4 + block_size].copy_from_slice(&our_response);
+        data[4 + block_size] = 0x81;
+        data[4 + block_size + 1] = block_size as u8;
+        data[4 + block_size + 2..4 + block_size + 2 + block_size].copy_from_slice(&our_challenge);
 
-        let mut challenge = [0u8; 8];
-        challenge.copy_from_slice(&data[14..22]);
-
-        let authentication = Apdu::new(Ins::Authenticate)
-            .params(ALGO_3DES, KEY_CARDMGM)
+        let auth_resp = Apdu::new(Ins::Authenticate)
+            .params(algo_id, KEY_CARDMGM)
             .data(data)
             .transmit(&txn, 261)?;
 
-        if !authentication.is_success() {
+        if !auth_resp.is_success() {
+            error!(
+                "authenticate_with: card rejected our response (algo_id=0x{:02x})",
+                algo_id
+            );
             return Err(Error::AuthenticationError);
         }
 
-        // compare the response from the card with our challenge
-        let response = mgm_key.encrypt(&challenge);
+        // Step 3: verify the card's response to our challenge.
+        // The card returns: 7C len 82 block_size <card_encrypted_our_challenge>
+        let expected_resp_len = 2 + 2 + block_size;
+        if auth_resp.data().len() < expected_resp_len {
+            error!(
+                "authenticate_with: auth response too short: {} < {}",
+                auth_resp.data().len(),
+                expected_resp_len,
+            );
+            return Err(Error::AuthenticationError);
+        }
 
-        use subtle::ConstantTimeEq;
-        if response.ct_eq(&authentication.data()[4..12]).unwrap_u8() != 1 {
+        let card_response = &auth_resp.data()[4..4 + block_size];
+        let expected = mgm_key.encrypt_block(&our_challenge);
+
+        if expected.ct_eq(card_response).unwrap_u8() != 1 {
+            error!("authenticate_with: card challenge response did not match");
             return Err(Error::AuthenticationError);
         }
 

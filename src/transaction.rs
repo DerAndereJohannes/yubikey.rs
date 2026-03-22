@@ -71,7 +71,10 @@ impl<'tx> Transaction<'tx> {
                 e
             })?;
 
-        if !response.is_success() {
+        if !matches!(
+            response.status_words(),
+            StatusWords::Success | StatusWords::BytesRemaining { .. }
+        ) {
             error!(
                 "failed selecting application: {:04x}",
                 response.status_words().code()
@@ -89,10 +92,10 @@ impl<'tx> Transaction<'tx> {
 
     /// Get the version of the PIV application installed on the YubiKey.
     pub fn get_version(&self) -> Result<Version> {
-        // get version from device
         let response = Apdu::new(Ins::GetVersion).transmit(self, 261)?;
 
         if !response.is_success() {
+            error!("get_version failed: {:04x}", response.status_words().code());
             return Err(Error::GenericError);
         }
 
@@ -178,6 +181,7 @@ impl<'tx> Transaction<'tx> {
     /// Verify device PIN.
     pub fn verify_pin(&self, pin: &[u8]) -> Result<()> {
         if pin.len() > CB_PIN_MAX {
+            error!("verify_pin SizeError: pin len {} > {}", pin.len(), CB_PIN_MAX);
             return Err(Error::SizeError);
         }
 
